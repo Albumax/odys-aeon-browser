@@ -1,0 +1,15 @@
+#!/bin/sh
+# Web browser. If it already waits in memory a short message brings it up; starting Python only to say so took 3 s.
+m() { gdbus call --session --timeout 5 --dest org.aeon.Tarayici --object-path /org/aeon/Tarayici --method "org.freedesktop.Application.$@" >/dev/null 2>&1; }
+case "$#$1" in
+	0) m Activate '{}' && exit;;
+	1http*[\'\\]*) ;;
+	1http*) m Open "['$1']" '{}' && exit;;
+esac
+# Own engine (WebKitGTK with JIT and the tablet's video decoder, see OKU.md); MOTOR=eski or a missing folder: Debian's engine.
+# Dolby is off and AAC goes to faad: loading FFmpeg (174 libraries) for the sound kept one core busy for 4 s just when a video starts.
+# VP9 and AV1 are switched off so that sites send H.264, which the decoder can do. Debian's engine cannot use the decoder.
+if [ "$MOTOR" != eski ] && [ -e /opt/aeon-webkit/lib/libwebkit2gtk-4.1.so.0 ]; then
+	export LD_LIBRARY_PATH=/opt/aeon-webkit/lib WEBKIT_GST_DMABUF_FORMATS=NV12 GST_PLUGIN_FEATURE_RANK=vp9dec:0,avdec_vp9:0,vp9alphadecodebin:0,av1dec:0,avdec_eac3:0,avdec_ac3:0,avdec_ac3_fixed:0,faad:300
+else export GST_PLUGIN_FEATURE_RANK=v4l2slh264dec:0,v4l2slvp8dec:0,v4l2slmpeg2dec:0; fi
+exec python3 /usr/local/lib/aeon/tarayici.py "$@"

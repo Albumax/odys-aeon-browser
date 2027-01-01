@@ -1,0 +1,1049 @@
+--- a/Source/WebCore/platform/graphics/gstreamer/MediaPlayerPrivateGStreamer.cpp
++++ b/Source/WebCore/platform/graphics/gstreamer/MediaPlayerPrivateGStreamer.cpp
+@@ -89,6 +89,7 @@
+ #include <gst/pbutils/missing-plugins.h>
+ #include <gst/pbutils/pbutils.h>
+ #include <gst/video/gstvideometa.h>
++#include <sys/resource.h>
+ #include <limits>
+ #include <wtf/FileSystem.h>
+ #include <wtf/glib/WTFGType.h>
+@@ -3660,6 +3661,14 @@
+         player->handleMessage(message);
+     });
+ 
++    // Sent by every streaming thread itself when it starts.
++    g_signal_connect(bus.get(), "sync-message::stream-status", G_CALLBACK(+[](GstBus*, GstMessage* message, gpointer) {
++        GstStreamStatusType type;
++        gst_message_parse_stream_status(message, &type, nullptr);
++        if (type == GST_STREAM_STATUS_TYPE_ENTER)
++            setpriority(PRIO_PROCESS, 0, -10);
++    }), nullptr);
++
+     g_signal_connect_swapped(bus.get(), "sync-message::need-context", G_CALLBACK(+[](MediaPlayerPrivateGStreamer* player, GstMessage* message) {
+         player->handleNeedContextMessage(message);
+     }), this);
+--- a/Source/WebCore/platform/graphics/gstreamer/GLVideoSinkGStreamer.cpp
++++ b/Source/WebCore/platform/graphics/gstreamer/GLVideoSinkGStreamer.cpp
+@@ -166,6 +166,18 @@
+         gst_bin_add_many(GST_BIN_CAST(sink), upload, colorconvert, nullptr);
+         gst_element_link_many(upload, colorconvert, sink->priv->queue.get(), nullptr);
+         sinkPad = adoptGRef(gst_element_get_static_pad(upload, "sink"));
++#if USE(GBM)
++        if (!s_isDMABufDisabled && g_getenv("WEBKIT_GST_DMABUF_FORMATS")) {
++            auto filter = makeGStreamerElement("capsfilter"_s);
++            RELEASE_ASSERT(filter);
++            GRefPtr filterCaps = buildDMABufCaps();
++            gst_caps_append(filterCaps.get(), gst_caps_new_empty_simple("video/x-raw"));
++            g_object_set(filter, "caps", filterCaps.get(), nullptr);
++            gst_bin_add(GST_BIN_CAST(sink), filter);
++            gst_element_link(filter, upload);
++            sinkPad = adoptGRef(gst_element_get_static_pad(filter, "sink"));
++        }
++#endif
+ 
+         GstElement* imxVideoConvert = nullptr;
+         if (GRefPtr imxVideoConvertFactory = adoptGRef(gst_element_factory_find("imxvideoconvert_g2d"))) {
+--- a/Source/WebCore/platform/graphics/texmap/coordinated/CoordinatedPlatformLayerBufferYUV.cpp
++++ b/Source/WebCore/platform/graphics/texmap/coordinated/CoordinatedPlatformLayerBufferYUV.cpp
+@@ -263,11 +263,11 @@
+         case YuvToRgbColorSpace::Bt601:
+             return kRec601_Limited_SkYUVColorSpace;
+         case YuvToRgbColorSpace::Bt709:
+-            return kRec709_Full_SkYUVColorSpace;
++            return kRec709_Limited_SkYUVColorSpace;
+         case YuvToRgbColorSpace::Bt2020:
+-            return kBT2020_8bit_Full_SkYUVColorSpace;
++            return kBT2020_8bit_Limited_SkYUVColorSpace;
+         case YuvToRgbColorSpace::Smpte240M:
+-            return kSMPTE240_Full_SkYUVColorSpace;
++            return kSMPTE240_Limited_SkYUVColorSpace;
+         }
+         RELEASE_ASSERT_NOT_REACHED();
+     }();
+@@ -281,7 +281,7 @@
+     sk_sp<SkColorSpace> colorSpace = [&] {
+         switch (m_transferFunction) {
+         case TransferFunction::Bt709:
+-            return SkColorSpace::MakeRGB(SkNamedTransferFn::kRec709, SkNamedGamut::kSRGB);
++            return SkColorSpace::MakeSRGB();
+         case TransferFunction::Pq:
+             return SkColorSpace::MakeRGB(SkNamedTransferFn::kPQ, SkNamedGamut::kRec2020);
+         }
+--- a/Source/WebCore/platform/graphics/skia/FontCacheSkia.cpp
++++ b/Source/WebCore/platform/graphics/skia/FontCacheSkia.cpp
+@@ -414,7 +414,16 @@
+         return nullptr;
+     auto familyName = getFamilyNameStringFromFamily(family);
+     auto skFontStyle = skiaFontStyle(fontDescription);
+-    auto typeface = fontManager().matchFamilyStyle(familyName.utf8().data(), skFontStyle);
++    // One FontCache per thread, so this is per thread too. Sizes share the typeface; families that do not exist are remembered as well.
++    static const bool noMemory = getenv("WEBKIT_SLOW_FONTS");
++    static thread_local HashMap<String, sk_sp<SkTypeface>>* known;
++    if (!known)
++        known = new HashMap<String, sk_sp<SkTypeface>>;
++    if (noMemory || known->size() > 2000)
++        known->clear();
++    auto typeface = known->ensure(makeString(familyName, '/', skFontStyle.weight(), '/', skFontStyle.width(), '/', static_cast<int>(skFontStyle.slant())), [&] {
++        return fontManager().matchFamilyStyle(familyName.utf8().data(), skFontStyle);
++    }).iterator->value;
+     if (!typeface)
+         return nullptr;
+ 
+--- a/Source/WebCore/platform/graphics/skia/SkiaCompositingLayer.h
++++ b/Source/WebCore/platform/graphics/skia/SkiaCompositingLayer.h
+@@ -149,6 +149,7 @@
+     // backdrop rect may both overhang, and which a filter such as a blur may paint outside of.
+     FloatRect paintedLayerRect() const;
+     Ref<SkiaCompositingLayer> backdropRoot();
++    void findOccluder(const SkCanvas&, Vector<const SkiaCompositingLayer*>& currentPath, Vector<const SkiaCompositingLayer*>& result, sk_sp<SkImage>&);
+ 
+     bool computeTransformsAndAnimations(const TransformationMatrix& parentTransform, const TransformationMatrix& futureParentTransform, MonotonicTime);
+ 
+@@ -216,6 +217,8 @@
+         RefPtr<SkiaCompositingLayer> paintingBackdropForLayer;
+         bool skipAfterBackdrop { false };
+         SkiaCompositingLayerImageSetBatch imageSetBatch;
++        // From the root to the layer that hides everything painted before it; emptied when that layer is reached.
++        Vector<const SkiaCompositingLayer*> occluderPath;
+ 
+         // Painting a backdrop walks the backdrop root's subtree, which reaches the earlier backdrop-filter
+         // layers again. Keep their filtered backdrops for the rest of the frame instead of filtering them again.
+@@ -366,6 +369,7 @@
+     RefPtr<CoordinatedImageBackingStore> m_imageBackingStore;
+     std::unique_ptr<CoordinatedPlatformLayerBuffer> m_contentsBuffer;
+     Color m_contentsSolidColor;
++    sk_sp<SkImage> m_occluderImage;
+     std::optional<DebugBorder> m_debugBorder;
+     std::optional<unsigned> m_repaintCount;
+ 
+--- a/Source/WebCore/platform/graphics/skia/SkiaCompositingLayer.cpp
++++ b/Source/WebCore/platform/graphics/skia/SkiaCompositingLayer.cpp
+@@ -32,6 +32,7 @@
+ #include "CoordinatedImageBackingStore.h"
+ #include "CoordinatedPlatformLayerBuffer.h"
+ #include "CoordinatedPlatformLayerBufferHolePunch.h"
++#include "CoordinatedPlatformLayerBufferVideo.h"
+ #include "CoordinatedTileBuffer.h"
+ #include "FilterOperations.h"
+ #include "FontCache.h"
+@@ -559,6 +560,52 @@
+     return hasRunningAnimations;
+ }
+ 
++void SkiaCompositingLayer::findOccluder(const SkCanvas& canvas, Vector<const SkiaCompositingLayer*>& currentPath, Vector<const SkiaCompositingLayer*>& result, sk_sp<SkImage>& resultImage)
++{
++    if (!isVisible() || opacity() != 1 || m_mask || m_replica || m_replicatedLayer || m_blendMode || m_shouldBlend || m_backdrop.filter || filter())
++        return;
++    // A 3D wrapper without content of its own around a single flat child paints just that child.
++    if (m_preserves3D && (hasVisualContent() || m_children.size() != 1 || m_children[0]->m_preserves3D))
++        return;
++
++    const auto matrix = (canvas.getLocalToDevice() * SkM44(m_transforms.combined)).asM33();
++    const bool isPlain = !matrix.hasPerspective() && matrix.rectStaysRect();
++    const auto coversTarget = [&](const FloatRect& rect) {
++        const auto size = canvas.getBaseLayerSize();
++        return isPlain && matrix.mapRect(SkRect(rect)).makeOutset(0.01f, 0.01f).contains(SkRect::MakeIWH(size.width(), size.height()));
++    };
++
++    currentPath.append(this);
++    auto removeFromPath = makeScopeExit([&] { currentPath.removeLast(); });
++
++    if (hasVisiblePaintableContent() && paintsContentsRect() && coversTarget(m_contentsRect)) {
++        if (m_contentsSolidColor.isValid() && m_contentsSolidColor.isVisible()) {
++            if (m_contentsSolidColor.isOpaque()) {
++                result = currentPath;
++                resultImage = nullptr;
++            }
++        } else if (m_contentsBuffer && is<CoordinatedPlatformLayerBufferVideo>(*m_contentsBuffer) && m_contentsBuffer->flags().isEmpty()
++            && !m_contentsClippingRect.hasNonZeroRadii() && coversTarget(m_contentsClippingRect.rect())) {
++            if (auto image = m_contentsBuffer->skiaImage()) {
++                result = currentPath;
++                resultImage = WTF::move(image);
++            }
++        }
++    }
++
++    if (m_masksToBounds && !m_preserves3D) {
++        FloatRect bounds = m_rect;
++        bounds.moveBy(m_boundsOrigin);
++        if (!coversTarget(bounds) || !coversTarget(m_rect))
++            return;
++    }
++    if (m_contentsRectClipsDescendants && !m_preserves3D && (m_contentsClippingRect.hasNonZeroRadii() || !coversTarget(m_contentsClippingRect.rect())))
++        return;
++
++    for (auto& child : m_children)
++        child->findOccluder(canvas, currentPath, result, resultImage);
++}
++
+ bool SkiaCompositingLayer::paint(SkCanvas& canvas, std::optional<Damage>& frameDamage, const std::optional<Damage>& priorTargetDamage, std::optional<SkColor> clearColor)
+ {
+     // Both walks below assume the animations have been applied and the transforms computed.
+@@ -629,7 +676,23 @@
+         PaintContext context;
+         context.compositingDamageRegion = WTF::move(damageRegion);
+ 
++        static const bool occlusionDisabled = getenv("WEBKIT_DISABLE_OCCLUSION");
++        if (!occlusionDisabled) {
++            Vector<const SkiaCompositingLayer*> currentPath;
++            sk_sp<SkImage> image;
++            findOccluder(canvas, currentPath, context.occluderPath, image);
++            if (!context.occluderPath.isEmpty())
++                const_cast<SkiaCompositingLayer*>(context.occluderPath.last())->m_occluderImage = WTF::move(image);
++        }
++
++        const auto* occluder = context.occluderPath.isEmpty() ? nullptr : context.occluderPath.last();
+         recursivePaint(canvas, context);
++        if (occluder)
++            const_cast<SkiaCompositingLayer*>(occluder)->m_occluderImage = nullptr;
++        if (!context.occluderPath.isEmpty()) { // Never reached: nothing was painted, so paint everything.
++            context.occluderPath.clear();
++            recursivePaint(canvas, context);
++        }
+         context.imageSetBatch.flushIfNeeded(canvas);
+     }
+ 
+@@ -667,6 +730,12 @@
+     }
+ #endif
+ 
++    if (!context.occluderPath.isEmpty()) {
++        if (context.occluderPath.last() != this)
++            return;
++        context.occluderPath.clear();
++    }
++
+     if (!hasVisiblePaintableContent())
+         return;
+ 
+@@ -818,7 +887,7 @@
+                 drawRectRestricted(canvas, context.damageRegionOrNull(), SkRect(m_contentsRect), paint);
+             } else
+ #endif // ENABLE(VIDEO)
+-                image = m_contentsBuffer->skiaImage();
++                image = m_occluderImage ? std::exchange(m_occluderImage, nullptr) : m_contentsBuffer->skiaImage();
+ 
+             auto flags = m_contentsBuffer->flags();
+             rotationMatrix = rotateContentsIfNeeded(flags, m_contentsRect);
+@@ -1623,6 +1692,8 @@
+         return;
+     if (!isVisible())
+         return;
++    if (!context.occluderPath.isEmpty() && !context.occluderPath.contains(this))
++        return;
+ 
+     SetForScope scopedOpacity(context.opacity, context.opacity * opacity());
+ 
+--- a/Source/WebCore/platform/graphics/skia/SkiaSystemFallbackFontCache.cpp
++++ b/Source/WebCore/platform/graphics/skia/SkiaSystemFallbackFontCache.cpp
+@@ -197,8 +197,14 @@
+         return nullptr;
+     }
+ 
+-    auto& fontSetCache = m_cache.ensure(locale.isNull() ? emptyString() : locale, [&] {
+-        return FontSetCache::create(locale);
++    // The language only decides between fonts where the same character looks different; elsewhere one sorted list serves all.
++    static const bool everyLocale = getenv("WEBKIT_SLOW_FONTS");
++    auto language = locale.left(locale.find('-')).convertToASCIILowercase();
++    bool matters = everyLocale || language == "und"_s || language == "zh"_s || language == "ja"_s || language == "ko"_s || language == "yue"_s || language == "wuu"_s
++        || language == "nan"_s || language == "hak"_s || language == "gan"_s || language == "lzh"_s || language == "ur"_s || language == "ks"_s;
++    String key = matters && !locale.isEmpty() ? locale : emptyString();
++    auto& fontSetCache = m_cache.ensure(key, [&] {
++        return FontSetCache::create(key.isEmpty() ? String() : key);
+     }).iterator->value;
+ 
+     if (!fontSetCache)
+--- a/Source/WebCore/page/scrolling/ScrollingThread.cpp
++++ b/Source/WebCore/page/scrolling/ScrollingThread.cpp
+@@ -29,6 +29,7 @@
+ #if ENABLE(SCROLLING_THREAD) || ENABLE(THREADED_ANIMATIONS)
+ 
+ #include <mutex>
++#include <sys/resource.h>
+ #include <wtf/MainThread.h>
+ #include <wtf/NeverDestroyed.h>
+ 
+@@ -43,6 +44,7 @@
+ ScrollingThread::ScrollingThread()
+     : m_runLoop(RunLoop::create("WebCore: Scrolling"_s, ThreadType::Graphics, Thread::QOS::UserInteractive))
+ {
++    m_runLoop->dispatch([] { setpriority(PRIO_PROCESS, 0, -10); });
+ }
+ 
+ bool ScrollingThread::isCurrentThread()
+--- a/Source/WebKit/PlatformGTK.cmake
++++ b/Source/WebKit/PlatformGTK.cmake
+@@ -98,6 +98,8 @@
+ 
+ if (ENABLE_WAYLAND_TARGET)
+     list(APPEND WebKit_DERIVED_SOURCES
++        ${WebKitGTK_DERIVED_SOURCES_DIR}/linux-dmabuf-v1-protocol.c
++        ${WebKitGTK_DERIVED_SOURCES_DIR}/viewporter-protocol.c
+         ${WebKitGTK_DERIVED_SOURCES_DIR}/pointer-constraints-unstable-v1-protocol.c
+         ${WebKitGTK_DERIVED_SOURCES_DIR}/relative-pointer-unstable-v1-protocol.c
+     )
+@@ -504,6 +506,22 @@
+         VERBATIM
+     )
+ 
++    add_custom_command(
++        OUTPUT ${WebKitGTK_DERIVED_SOURCES_DIR}/linux-dmabuf-v1-protocol.c
++        DEPENDS ${WAYLAND_PROTOCOLS_DATADIR}/stable/linux-dmabuf/linux-dmabuf-v1.xml
++        COMMAND ${WAYLAND_SCANNER} private-code ${WAYLAND_PROTOCOLS_DATADIR}/stable/linux-dmabuf/linux-dmabuf-v1.xml ${WebKitGTK_DERIVED_SOURCES_DIR}/linux-dmabuf-v1-protocol.c
++        COMMAND ${WAYLAND_SCANNER} client-header ${WAYLAND_PROTOCOLS_DATADIR}/stable/linux-dmabuf/linux-dmabuf-v1.xml ${WebKitGTK_DERIVED_SOURCES_DIR}/linux-dmabuf-v1-client-protocol.h
++        VERBATIM
++    )
++
++    add_custom_command(
++        OUTPUT ${WebKitGTK_DERIVED_SOURCES_DIR}/viewporter-protocol.c
++        DEPENDS ${WAYLAND_PROTOCOLS_DATADIR}/stable/viewporter/viewporter.xml
++        COMMAND ${WAYLAND_SCANNER} private-code ${WAYLAND_PROTOCOLS_DATADIR}/stable/viewporter/viewporter.xml ${WebKitGTK_DERIVED_SOURCES_DIR}/viewporter-protocol.c
++        COMMAND ${WAYLAND_SCANNER} client-header ${WAYLAND_PROTOCOLS_DATADIR}/stable/viewporter/viewporter.xml ${WebKitGTK_DERIVED_SOURCES_DIR}/viewporter-client-protocol.h
++        VERBATIM
++    )
++
+     add_custom_command(
+         OUTPUT ${WebKitGTK_DERIVED_SOURCES_DIR}/relative-pointer-unstable-v1-protocol.c
+         DEPENDS ${WAYLAND_PROTOCOLS_DATADIR}/unstable/relative-pointer/relative-pointer-unstable-v1.xml
+--- a/Source/WebKit/UIProcess/API/gtk/WebKitWebViewBasePrivate.h
++++ b/Source/WebKit/UIProcess/API/gtk/WebKitWebViewBasePrivate.h
+@@ -49,6 +49,8 @@
+ 
+ WebKitWebViewBase* webkitWebViewBaseCreate(const API::PageConfiguration&);
+ WebKit::WebPageProxy* webkitWebViewBaseGetPage(WebKitWebViewBase*);
++bool webkitWebViewBaseCanPresentDirectly(WebKitWebViewBase*);
++void webkitWebViewBaseDidPresentDirectly(WebKitWebViewBase*);
+ double webkitWebViewBaseGetPageScale(WebKitWebViewBase*);
+ void webkitWebViewBaseCreateWebPage(WebKitWebViewBase*, Ref<API::PageConfiguration>&&);
+ void webkitWebViewBaseSetTooltipText(WebKitWebViewBase*, const char*);
+--- a/Source/WebKit/UIProcess/API/gtk/WebKitWebViewBase.cpp
++++ b/Source/WebKit/UIProcess/API/gtk/WebKitWebViewBase.cpp
+@@ -345,6 +345,7 @@
+     IntSize contentsSize;
+     std::optional<MotionEvent> lastMotionEvent;
+     bool isBlank;
++    bool isTakingSnapshot { false };
+     bool shouldNotifyFocusEvents { true };
+ 
+     ToplevelWindow* toplevelOnScreenWindow { nullptr };
+@@ -859,6 +860,23 @@
+     }
+ }
+ 
++// The page may cover the widget's area by itself unless GTK has to draw something over or instead of it.
++bool webkitWebViewBaseCanPresentDirectly(WebKitWebViewBase* webViewBase)
++{
++#if USE(GTK4)
++    return false;
++#else
++    auto* priv = webViewBase->priv;
++    return gtk_widget_get_mapped(GTK_WIDGET(webViewBase)) && !priv->isBlank && !priv->dialog && !priv->inspectorView && priv->children.isEmpty()
++        && !priv->pageProxy->isShowingNavigationGestureSnapshot();
++#endif
++}
++
++void webkitWebViewBaseDidPresentDirectly(WebKitWebViewBase* webViewBase)
++{
++    webkitWebViewBaseNextPresentationUpdateFrame(webViewBase);
++}
++
+ static void webkitWebViewBaseDispose(GObject* gobject)
+ {
+     WebKitWebViewBase* webView = WEBKIT_WEB_VIEW_BASE(gobject);
+@@ -944,13 +962,15 @@
+         return FALSE;
+ 
+     bool notifyNextPresentationUpdate = false;
++    if (webViewBase->priv->isBlank && webViewBase->priv->acceleratedBackingStore)
++        webViewBase->priv->acceleratedBackingStore->hideDirect();
+     if (!webViewBase->priv->isBlank) {
+         bool showingNavigationSnapshot = webViewBase->priv->pageProxy->isShowingNavigationGestureSnapshot();
+         if (showingNavigationSnapshot)
+             cairo_push_group(cr);
+ 
+         ASSERT(webViewBase->priv->acceleratedBackingStore);
+-        notifyNextPresentationUpdate = webViewBase->priv->acceleratedBackingStore->paint(cr, clipRect);
++        notifyNextPresentationUpdate = webViewBase->priv->acceleratedBackingStore->paint(cr, clipRect, webViewBase->priv->isTakingSnapshot);
+ 
+         if (showingNavigationSnapshot) {
+             RefPtr<cairo_pattern_t> group = adoptRef(cairo_pop_group(cr));
+@@ -1054,6 +1074,10 @@
+ #endif
+ 
+     webkitWebViewBaseSetSize(webViewBase, viewRect.size());
++#if !USE(GTK4)
++    if (priv->acceleratedBackingStore)
++        priv->acceleratedBackingStore->updateDirectPosition();
++#endif
+ }
+ 
+ #if USE(GTK4)
+@@ -1100,6 +1124,10 @@
+     }
+ 
+     webkitWebViewBaseUpdateVisibility(webViewBase);
++#if !USE(GTK4)
++    if (priv->acceleratedBackingStore)
++        priv->acceleratedBackingStore->mapped();
++#endif
+ }
+ 
+ static void webkitWebViewBaseUnmap(GtkWidget* widget)
+@@ -1111,6 +1139,10 @@
+ #endif
+ 
+     GTK_WIDGET_CLASS(webkit_web_view_base_parent_class)->unmap(widget);
++#if !USE(GTK4)
++    if (auto& store = WEBKIT_WEB_VIEW_BASE(widget)->priv->acceleratedBackingStore)
++        store->hideDirect();
++#endif
+ 
+     webkitWebViewBaseUpdateVisibility(WEBKIT_WEB_VIEW_BASE(widget));
+ }
+@@ -3012,7 +3044,9 @@
+         cairo_rectangle(cr.get(), clipRect->x(), clipRect->y(), clipRect->width(), clipRect->height());
+         cairo_clip(cr.get());
+     }
++    webkitWebViewBase->priv->isTakingSnapshot = true;
+     webkitWebViewBaseDraw(GTK_WIDGET(webkitWebViewBase), cr.get());
++    webkitWebViewBase->priv->isTakingSnapshot = false;
+ 
+     return ViewSnapshot::create(WTF::move(surface));
+ #else
+--- a/Source/WebKit/UIProcess/gtk/AcceleratedBackingStore.h
++++ b/Source/WebKit/UIProcess/gtk/AcceleratedBackingStore.h
+@@ -48,6 +48,12 @@
+ struct gbm_bo;
+ #endif
+ 
++struct wl_buffer;
++struct wl_callback;
++struct wl_subsurface;
++struct wl_surface;
++struct wp_viewport;
++
+ namespace WebCore {
+ class NativeImage;
+ class ShareableBitmap;
+@@ -80,7 +86,10 @@
+ #if USE(GTK4)
+     bool snapshot(GtkSnapshot*);
+ #else
+-    bool paint(cairo_t*, const WebCore::IntRect&);
++    bool paint(cairo_t*, const WebCore::IntRect&, bool forSnapshot);
++    void hideDirect();
++    void mapped();
++    void updateDirectPosition();
+ #endif
+     void realize();
+     void unrealize();
+@@ -101,10 +110,23 @@
+ 
+     void ensureGLContext();
+     bool swapBuffersIfNeeded();
++    bool ensureDirectSurface();
++    void attachDirect();
++    void updateDirectCrop();
++    bool presentDirectly();
+ 
+     class Buffer : public RefCounted<Buffer> {
+     public:
+-        virtual ~Buffer() = default;
++        virtual ~Buffer();
++
++        // Direct presentation: the same memory as a wl_buffer. The compositor may still read it after it was replaced,
++        // so it goes back to the web process only when both sides are done with it.
++        void createWaylandBuffer(const WebCore::DMABufBufferAttributes&);
++        struct wl_buffer* waylandBuffer() const { return m_waylandBuffer; }
++        const WebCore::IntSize& size() const { return m_size; }
++        void setIsHeldByCompositor() { m_isHeldByCompositor = true; }
++        void compositorReleased();
++        void releaseWhenIdle();
+ 
+         enum class Type {
+ #if GTK_CHECK_VERSION(4, 13, 4)
+@@ -148,6 +170,9 @@
+         uint64_t m_surfaceID { 0 };
+         WebCore::IntSize m_size;
+         RendererBufferFormat::Usage m_usage { RendererBufferFormat::Usage::Rendering };
++        struct wl_buffer* m_waylandBuffer { nullptr };
++        bool m_isHeldByCompositor { false };
++        bool m_shouldReleaseWhenIdle { false };
+     };
+ 
+ #if GTK_CHECK_VERSION(4, 13, 4)
+@@ -175,6 +200,7 @@
+     public:
+         static RefPtr<Buffer> create(WebPageProxy&, RendererBufferIdentifier, uint64_t surfaceID, const WebCore::IntSize&, RendererBufferFormat::Usage, WebCore::DMABufBufferAttributes&&);
+         ~BufferEGLImage();
++        const WebCore::DMABufBufferAttributes& attributes() const { return m_dmaBufAttributes; }
+ 
+     private:
+         BufferEGLImage(WebPageProxy&, RendererBufferIdentifier, uint64_t surfaceID, const WebCore::IntSize&, RendererBufferFormat::Usage, WebCore::DMABufBufferAttributes&&, EGLImage);
+@@ -269,6 +295,13 @@
+     Rects m_pendingDamageRects;
+     HashMap<RendererBufferIdentifier, RefPtr<Buffer>> m_buffers;
+     bool m_needsFrame { false };
++    bool m_committedContentsReady { false };
++    struct wl_surface* m_directSurface { nullptr };
++    struct wl_subsurface* m_directSubsurface { nullptr };
++    struct wl_surface* m_directParent { nullptr };
++    struct wl_callback* m_directFrameCallback { nullptr };
++    struct wp_viewport* m_directViewport { nullptr };
++    WebCore::IntPoint m_directPosition;
+ };
+ 
+ } // namespace WebKit
+--- a/Source/WebKit/UIProcess/gtk/AcceleratedBackingStore.cpp
++++ b/Source/WebKit/UIProcess/gtk/AcceleratedBackingStore.cpp
+@@ -36,6 +36,7 @@
+ #include "LayerTreeContext.h"
+ #include "MessageSenderInlines.h"
+ #include "RendererBufferTransportMode.h"
++#include "WebKitWebViewBasePrivate.h"
+ #include "WebPageProxy.h"
+ #include "WebProcessProxy.h"
+ #include <WebCore/DMABufBuffer.h>
+@@ -53,6 +54,12 @@
+ #include <wtf/glib/GUniquePtr.h>
+ #include <wtf/glib/WTFGType.h>
+ 
++#if PLATFORM(WAYLAND) && !USE(GTK4)
++#include "linux-dmabuf-v1-client-protocol.h"
++#include "viewporter-client-protocol.h"
++#include <gdk/gdkwayland.h>
++#endif
++
+ #if USE(LIBDRM)
+ #include <drm_fourcc.h>
+ #endif
+@@ -270,7 +277,7 @@
+ AcceleratedBackingStore::AcceleratedBackingStore(WebPageProxy& webPage)
+     : m_webPage(webPage)
+     , m_fenceMonitor([this] {
+-        if (m_webPage)
++        if (m_webPage && !presentDirectly())
+             gtk_widget_queue_draw(m_webPage->viewWidget());
+     })
+     , m_legacyMainFrameProcess(webPage.legacyMainFrameProcess())
+@@ -279,6 +286,9 @@
+ 
+ AcceleratedBackingStore::~AcceleratedBackingStore()
+ {
++#if !USE(GTK4)
++    hideDirect();
++#endif
+     if (m_surfaceID) {
+         if (RefPtr legacyMainFrameProcess = m_legacyMainFrameProcess.get())
+             legacyMainFrameProcess->removeMessageReceiver(Messages::AcceleratedBackingStore::messageReceiverName(), m_surfaceID);
+@@ -297,6 +307,295 @@
+ {
+ }
+ 
++#if PLATFORM(WAYLAND) && !USE(GTK4)
++struct DirectPresentation {
++    struct wl_subcompositor* subcompositor { nullptr };
++    struct zwp_linux_dmabuf_v1* dmabuf { nullptr };
++    struct wp_viewporter* viewporter { nullptr };
++    struct wl_region* emptyRegion { nullptr };
++    Vector<std::pair<uint32_t, uint64_t>> formats;
++
++    bool supports(uint32_t fourcc, uint64_t modifier) const { return formats.contains(std::pair<uint32_t, uint64_t> { fourcc, modifier }); }
++};
++
++static const DirectPresentation* directPresentation()
++{
++    static DirectPresentation direct;
++    static bool available;
++    static std::once_flag onceFlag;
++    std::call_once(onceFlag, [] {
++        const char* disable = getenv("WEBKIT_DISABLE_DIRECT");
++        auto* gdkDisplay = gdk_display_get_default();
++        if ((disable && *disable && *disable != '0') || !GDK_IS_WAYLAND_DISPLAY(gdkDisplay))
++            return;
++
++        static const struct zwp_linux_dmabuf_v1_listener dmabufListener = {
++            [](void*, struct zwp_linux_dmabuf_v1*, uint32_t) { },
++            [](void*, struct zwp_linux_dmabuf_v1*, uint32_t format, uint32_t high, uint32_t low) {
++                direct.formats.append({ format, (static_cast<uint64_t>(high) << 32) | low });
++            }
++        };
++        static const struct wl_registry_listener registryListener = {
++            [](void*, struct wl_registry* registry, uint32_t name, const char* interface, uint32_t version) {
++                if (!g_strcmp0(interface, "wl_subcompositor"))
++                    direct.subcompositor = static_cast<struct wl_subcompositor*>(wl_registry_bind(registry, name, &wl_subcompositor_interface, 1));
++                else if (!g_strcmp0(interface, "wp_viewporter"))
++                    direct.viewporter = static_cast<struct wp_viewporter*>(wl_registry_bind(registry, name, &wp_viewporter_interface, 1));
++                else if (!g_strcmp0(interface, "zwp_linux_dmabuf_v1") && version >= 3) {
++                    direct.dmabuf = static_cast<struct zwp_linux_dmabuf_v1*>(wl_registry_bind(registry, name, &zwp_linux_dmabuf_v1_interface, 3));
++                    zwp_linux_dmabuf_v1_add_listener(direct.dmabuf, &dmabufListener, nullptr);
++                }
++            },
++            [](void*, struct wl_registry*, uint32_t) { }
++        };
++
++        // A queue of its own, so that waiting here does not dispatch GTK's events.
++        auto* display = gdk_wayland_display_get_wl_display(gdkDisplay);
++        auto* queue = wl_display_create_queue(display);
++        auto* wrapper = static_cast<struct wl_display*>(wl_proxy_create_wrapper(display));
++        wl_proxy_set_queue(reinterpret_cast<struct wl_proxy*>(wrapper), queue);
++        auto* registry = wl_display_get_registry(wrapper);
++        wl_proxy_wrapper_destroy(wrapper);
++        wl_registry_add_listener(registry, &registryListener, nullptr);
++        wl_display_roundtrip_queue(display, queue);
++        wl_display_roundtrip_queue(display, queue);
++        wl_registry_destroy(registry);
++        if (direct.subcompositor)
++            wl_proxy_set_queue(reinterpret_cast<struct wl_proxy*>(direct.subcompositor), nullptr);
++        if (direct.viewporter)
++            wl_proxy_set_queue(reinterpret_cast<struct wl_proxy*>(direct.viewporter), nullptr);
++        if (direct.dmabuf)
++            wl_proxy_set_queue(reinterpret_cast<struct wl_proxy*>(direct.dmabuf), nullptr);
++        wl_event_queue_destroy(queue);
++
++        if (!direct.subcompositor || !direct.dmabuf || !direct.viewporter || direct.formats.isEmpty())
++            return;
++        direct.emptyRegion = wl_compositor_create_region(gdk_wayland_display_get_wl_compositor(gdkDisplay));
++        available = true;
++
++        // A popover is a subsurface and appears only with its window's next commit. GTK 3 does not ask for one, so in a
++        // window that is not being redrawn anyway menus sometimes stay invisible.
++        g_signal_add_emission_hook(g_signal_lookup("map", GTK_TYPE_WIDGET), 0, [](GSignalInvocationHint*, guint, const GValue* values, gpointer) -> gboolean {
++            auto* widget = GTK_WIDGET(g_value_get_object(values));
++            if (GTK_IS_POPOVER(widget)) {
++                for (unsigned delay : { 40, 200 }) {
++                    g_timeout_add_full(G_PRIORITY_DEFAULT, delay, [](gpointer data) -> gboolean {
++                        gtk_widget_queue_draw(GTK_WIDGET(data));
++                        return G_SOURCE_REMOVE;
++                    }, g_object_ref(gtk_widget_get_toplevel(widget)), g_object_unref);
++                }
++            }
++            return TRUE;
++        }, nullptr, nullptr);
++    });
++    return available ? &direct : nullptr;
++}
++
++AcceleratedBackingStore::Buffer::~Buffer()
++{
++    if (m_waylandBuffer)
++        wl_buffer_destroy(m_waylandBuffer);
++}
++
++void AcceleratedBackingStore::Buffer::createWaylandBuffer(const DMABufBufferAttributes& attributes)
++{
++    auto* direct = directPresentation();
++    // An unsupported format would be a protocol error, which ends the whole program.
++    if (!direct || m_waylandBuffer || attributes.fds.isEmpty() || !direct->supports(attributes.fourcc.value, attributes.modifier))
++        return;
++
++    auto* params = zwp_linux_dmabuf_v1_create_params(direct->dmabuf);
++    for (unsigned i = 0; i < attributes.fds.size(); ++i)
++        zwp_linux_buffer_params_v1_add(params, attributes.fds[i].value(), i, attributes.offsets[i], attributes.strides[i], attributes.modifier >> 32, attributes.modifier & 0xffffffff);
++    m_waylandBuffer = zwp_linux_buffer_params_v1_create_immed(params, m_size.width(), m_size.height(), attributes.fourcc.value, 0);
++    zwp_linux_buffer_params_v1_destroy(params);
++
++    static const struct wl_buffer_listener listener = {
++        [](void* data, struct wl_buffer*) {
++            RefPtr buffer = static_cast<Buffer*>(data);
++            buffer->compositorReleased();
++        }
++    };
++    wl_buffer_add_listener(m_waylandBuffer, &listener, this);
++}
++
++void AcceleratedBackingStore::Buffer::compositorReleased()
++{
++    m_isHeldByCompositor = false;
++    if (std::exchange(m_shouldReleaseWhenIdle, false))
++        release();
++}
++
++void AcceleratedBackingStore::Buffer::releaseWhenIdle()
++{
++    if (m_isHeldByCompositor)
++        m_shouldReleaseWhenIdle = true;
++    else
++        release();
++}
++
++bool AcceleratedBackingStore::ensureDirectSurface()
++{
++    auto* direct = directPresentation();
++    RefPtr webPage = m_webPage.get();
++    if (!direct || !webPage)
++        return false;
++
++    auto* window = gtk_widget_get_window(webPage->viewWidget());
++    auto* toplevel = window ? gdk_window_get_toplevel(window) : nullptr;
++    auto* parent = toplevel && GDK_IS_WAYLAND_WINDOW(toplevel) ? gdk_wayland_window_get_wl_surface(toplevel) : nullptr;
++    if (!parent)
++        return false;
++
++    if (m_directSurface && m_directParent == parent)
++        return true;
++
++    hideDirect();
++    m_directParent = parent;
++    m_directSurface = wl_compositor_create_surface(gdk_wayland_display_get_wl_compositor(gdk_window_get_display(window)));
++    m_directViewport = wp_viewporter_get_viewport(direct->viewporter, m_directSurface);
++    m_directSubsurface = wl_subcompositor_get_subsurface(direct->subcompositor, m_directSurface, parent);
++    wl_subsurface_place_above(m_directSubsurface, parent); // Below popovers, which are subsurfaces too.
++    wl_subsurface_set_desync(m_directSubsurface);
++    wl_surface_set_input_region(m_directSurface, direct->emptyRegion);
++    wl_surface_set_buffer_transform(m_directSurface, WL_OUTPUT_TRANSFORM_FLIPPED_180); // GL's first row is the bottom one.
++    m_directPosition = { };
++    updateDirectPosition();
++    gtk_widget_queue_draw(webPage->viewWidget()); // The subsurface appears with the parent's next commit.
++    return true;
++}
++
++void AcceleratedBackingStore::updateDirectPosition()
++{
++    RefPtr webPage = m_webPage.get();
++    if (!m_directSubsurface || !webPage)
++        return;
++
++    IntPoint position;
++    for (auto* window = gtk_widget_get_window(webPage->viewWidget()); window && gdk_window_get_window_type(window) == GDK_WINDOW_CHILD; window = gdk_window_get_parent(window)) {
++        int x, y;
++        gdk_window_get_position(window, &x, &y);
++        position.move(x, y);
++    }
++    if (position == m_directPosition)
++        return;
++    m_directPosition = position;
++    wl_subsurface_set_position(m_directSubsurface, position.x(), position.y());
++    if (m_committedBuffer && m_committedBuffer->waylandBuffer()) {
++        updateDirectCrop();
++        wl_surface_commit(m_directSurface);
++    }
++    gtk_widget_queue_draw(webPage->viewWidget());
++}
++
++// A window that is covered completely (fullscreen) gets no frame callbacks from the compositor, and GTK would stop its
++// layout: the page kept its old size. So when the page starts at the window's corner its last row is left to the window.
++void AcceleratedBackingStore::updateDirectCrop()
++{
++    int scale = std::max(1, static_cast<int>(m_committedBuffer->deviceScaleFactor()));
++    int width = m_committedBuffer->size().width() / scale;
++    int height = m_committedBuffer->size().height() / scale;
++    if (m_directPosition.isZero() && height > 1) {
++        wp_viewport_set_source(m_directViewport, 0, 0, wl_fixed_from_int(width), wl_fixed_from_int(height - 1));
++        wp_viewport_set_destination(m_directViewport, width, height - 1);
++    } else {
++        wp_viewport_set_source(m_directViewport, wl_fixed_from_int(-1), wl_fixed_from_int(-1), wl_fixed_from_int(-1), wl_fixed_from_int(-1));
++        wp_viewport_set_destination(m_directViewport, -1, -1);
++    }
++}
++
++void AcceleratedBackingStore::attachDirect()
++{
++    static const struct wl_callback_listener listener = {
++        [](void* data, struct wl_callback* callback, uint32_t) {
++            auto& store = *static_cast<AcceleratedBackingStore*>(data);
++            wl_callback_destroy(callback);
++            store.m_directFrameCallback = nullptr;
++            store.frameDone();
++            if (store.m_pendingBuffer && store.m_webPage && !store.presentDirectly())
++                gtk_widget_queue_draw(store.m_webPage->viewWidget());
++        }
++    };
++
++    auto& buffer = *m_committedBuffer;
++    int scale = std::max(1, static_cast<int>(buffer.deviceScaleFactor()));
++    wl_surface_set_buffer_scale(m_directSurface, scale);
++    const auto& background = m_webPage->backgroundColor();
++    if (!background || background->isOpaque()) {
++        auto* region = wl_compositor_create_region(gdk_wayland_display_get_wl_compositor(gdk_display_get_default()));
++        wl_region_add(region, 0, 0, buffer.size().width() / scale, buffer.size().height() / scale);
++        wl_surface_set_opaque_region(m_directSurface, region);
++        wl_region_destroy(region);
++    } else
++        wl_surface_set_opaque_region(m_directSurface, nullptr);
++
++    updateDirectCrop();
++    wl_surface_attach(m_directSurface, buffer.waylandBuffer(), 0, 0);
++    wl_surface_damage(m_directSurface, 0, 0, buffer.size().width(), buffer.size().height()); // GTK 3 binds version 3: no damage_buffer.
++    buffer.setIsHeldByCompositor();
++    UNUSED_PARAM(listener);
++    if (m_directFrameCallback)
++        wl_callback_add_listener(m_directFrameCallback, &listener, this);
++    wl_surface_commit(m_directSurface);
++}
++
++bool AcceleratedBackingStore::presentDirectly()
++{
++    RefPtr webPage = m_webPage.get();
++    if (!webPage || !m_pendingBuffer || m_fenceMonitor.hasFileDescriptor() || !m_pendingBuffer->waylandBuffer() || m_directFrameCallback)
++        return false;
++    if (!webkitWebViewBaseCanPresentDirectly(WEBKIT_WEB_VIEW_BASE(webPage->viewWidget())) || !ensureDirectSurface())
++        return false;
++
++    m_pendingDamageRects = { };
++    RefPtr previous = std::exchange(m_committedBuffer, std::exchange(m_pendingBuffer, nullptr));
++    m_committedContentsReady = false;
++    updateDirectPosition();
++    m_directFrameCallback = wl_surface_frame(m_directSurface);
++    attachDirect();
++    if (previous && previous != m_committedBuffer)
++        previous->releaseWhenIdle();
++    webkitWebViewBaseDidPresentDirectly(WEBKIT_WEB_VIEW_BASE(webPage->viewWidget()));
++    return true;
++}
++
++void AcceleratedBackingStore::hideDirect()
++{
++    if (!m_directSurface)
++        return;
++
++    bool wasWaiting = !!m_directFrameCallback;
++    g_clear_pointer(&m_directFrameCallback, wl_callback_destroy);
++    g_clear_pointer(&m_directViewport, wp_viewport_destroy);
++    g_clear_pointer(&m_directSubsurface, wl_subsurface_destroy);
++    g_clear_pointer(&m_directSurface, wl_surface_destroy);
++    m_directParent = nullptr;
++    if (wasWaiting)
++        frameDone();
++}
++
++void AcceleratedBackingStore::mapped()
++{
++    // Coming back after the window or tab was hidden: show the last frame again.
++    RefPtr webPage = m_webPage.get();
++    if (!webPage || presentDirectly() || m_directSurface || !m_committedBuffer || !m_committedBuffer->waylandBuffer())
++        return;
++    if (webkitWebViewBaseCanPresentDirectly(WEBKIT_WEB_VIEW_BASE(webPage->viewWidget())) && ensureDirectSurface())
++        attachDirect();
++}
++#else
++AcceleratedBackingStore::Buffer::~Buffer() = default;
++void AcceleratedBackingStore::Buffer::createWaylandBuffer(const DMABufBufferAttributes&) { }
++void AcceleratedBackingStore::Buffer::compositorReleased() { }
++void AcceleratedBackingStore::Buffer::releaseWhenIdle() { release(); }
++bool AcceleratedBackingStore::presentDirectly() { return false; }
++#if !USE(GTK4)
++void AcceleratedBackingStore::updateDirectPosition() { }
++void AcceleratedBackingStore::hideDirect() { }
++void AcceleratedBackingStore::mapped() { }
++#endif
++#endif
++
+ float AcceleratedBackingStore::Buffer::deviceScaleFactor() const
+ {
+     return m_webPage ? m_webPage->deviceScaleFactor() : 1;
+@@ -800,8 +1099,10 @@
+     }
+ #endif
+ 
+-    if (RefPtr buffer = BufferEGLImage::create(*webPage, id, m_surfaceID, size, usage, WTF::move(dmaBufAttributes)))
++    if (RefPtr buffer = BufferEGLImage::create(*webPage, id, m_surfaceID, size, usage, WTF::move(dmaBufAttributes))) {
++        buffer->createWaylandBuffer(static_cast<BufferEGLImage&>(*buffer).attributes());
+         m_buffers.add(id, WTF::move(buffer));
++    }
+ }
+ 
+ void AcceleratedBackingStore::didCreateSHMBuffer(RendererBufferIdentifier id, ShareableBitmap::Handle&& handle)
+@@ -834,7 +1135,7 @@
+     // context while painting this buffer would switch the window to GL in the middle of a frame: GDK creates the
+     // EGL window surface but still commits that frame from shared memory, which the compositor rejects when the EGL
+     // surface uses explicit sync (NVIDIA). Create it now, before the frame that paints the buffer.
+-    if (buffer->type() == Buffer::Type::EglImage)
++    if (buffer->type() == Buffer::Type::EglImage && !(buffer->waylandBuffer() && webkitWebViewBaseCanPresentDirectly(WEBKIT_WEB_VIEW_BASE(m_webPage->viewWidget()))))
+         ensureGLContext();
+ #endif
+     m_pendingDamageRects = WTF::move(damageRects);
+@@ -862,9 +1163,12 @@
+ 
+ void AcceleratedBackingStore::unrealize()
+ {
++#if !USE(GTK4)
++    hideDirect();
++#endif
+     if (auto buffer = std::exchange(m_committedBuffer, nullptr)) {
+         m_needsFrame = true;
+-        buffer->release();
++        buffer->releaseWhenIdle();
+     }
+ 
+     if (m_gdkGLContext && m_gdkGLContext.get() == gdk_gl_context_get_current())
+@@ -899,6 +1203,12 @@
+         return;
+ 
+     if (m_surfaceID) {
++#if PLATFORM(WAYLAND) && !USE(GTK4)
++        if (m_directFrameCallback) {
++            g_clear_pointer(&m_directFrameCallback, wl_callback_destroy);
++            frameDone();
++        }
++#endif
+         if (m_pendingBuffer) {
+             frameDone();
+             m_pendingBuffer = nullptr;
+@@ -934,9 +1244,10 @@
+     m_pendingDamageRects = { };
+ 
+     if (m_committedBuffer)
+-        m_committedBuffer->release();
++        m_committedBuffer->releaseWhenIdle();
+ 
+     m_committedBuffer = WTF::move(m_pendingBuffer);
++    m_committedContentsReady = true;
+     return true;
+ }
+ 
+@@ -954,12 +1265,34 @@
+     return didSwapBuffers;
+ }
+ #else
+-bool AcceleratedBackingStore::paint(cairo_t* cr, const IntRect& clipRect)
++bool AcceleratedBackingStore::paint(cairo_t* cr, const IntRect& clipRect, bool forSnapshot)
+ {
+-    bool didSwapBuffers = swapBuffersIfNeeded();
++    RefPtr webPage = m_webPage.get();
++    if (webPage && !webkitWebViewBaseCanPresentDirectly(WEBKIT_WEB_VIEW_BASE(webPage->viewWidget())))
++        hideDirect();
++    if (m_pendingBuffer && !m_pendingBuffer->waylandBuffer())
++        hideDirect(); // Shared memory: GTK has to paint it.
++    // While a direct frame waits for the compositor, the next one stays pending.
++    bool didSwapBuffers = !presentDirectly() && !m_directSurface && swapBuffersIfNeeded();
+     if (!m_committedBuffer)
+         return false;
+ 
++    if (m_directSurface && !forSnapshot) {
++        // The page covers this area, except perhaps the last row.
++        cairo_set_source_rgb(cr, 0, 0, 0);
++        cairo_paint(cr);
++        return false;
++    }
++
++    if (!m_committedContentsReady) {
++        if (m_committedBuffer->type() == Buffer::Type::EglImage) {
++            ensureGLContext();
++            gdk_gl_context_make_current(m_gdkGLContext.get());
++        }
++        m_committedBuffer->didUpdateContents(nullptr, { });
++        m_committedContentsReady = true;
++    }
++
+     m_committedBuffer->paint(cr, clipRect);
+     if (didSwapBuffers)
+         frameDone();
+--- a/Source/WebKit/WebProcess/gtk/WebProcessMainGtk.cpp
++++ b/Source/WebKit/WebProcess/gtk/WebProcessMainGtk.cpp
+@@ -30,6 +30,7 @@
+ #include "AuxiliaryProcessMain.h"
+ #include "WebProcess.h"
+ #include <libintl.h>
++#include <sys/resource.h>
+ #include <locale.h>
+ 
+ #if USE(GSTREAMER)
+@@ -95,6 +96,7 @@
+ 
+ int WebProcessMain(int argc, char** argv)
+ {
++    setpriority(PRIO_PROCESS, 0, 0); // the window process runs at -10; page code must not
+     return AuxiliaryProcessMain<WebProcessMainGtk>(argc, argv);
+ }
+ 
+--- a/Source/WebKit/WebProcess/WebPage/CoordinatedGraphics/ThreadedCompositor.cpp
++++ b/Source/WebKit/WebProcess/WebPage/CoordinatedGraphics/ThreadedCompositor.cpp
+@@ -49,6 +49,7 @@
+ #include <skia/core/SkFontMgr.h>
+ #include <skia/core/SkPaint.h>
+ WTF_IGNORE_WARNINGS_IN_THIRD_PARTY_CODE_END
++#include <sys/resource.h>
+ #include <wtf/SetForScope.h>
+ #include <wtf/SystemTracing.h>
+ #include <wtf/TZoneMallocInlines.h>
+@@ -108,6 +109,7 @@
+     m_surface->didCreateCompositingRunLoop(m_workQueue->runLoop());
+ 
+     m_workQueue->dispatchSync([this] {
++        setpriority(PRIO_PROCESS, 0, -10); // this thread only; see WebProcessMain
+         // GLNativeWindowType depends on the EGL implementation: reinterpret_cast works
+         // for pointers (only if they are 64-bit wide and not for other cases), and static_cast for
+         // numeric types (and when needed they get extended to 64-bit) but not for pointers. Using
+@@ -209,8 +211,17 @@
+     }
+ 
+     if (m_state.isRenderTimerActive) {
+-        if (!m_renderTimer.isActive())
+-            m_renderTimer.startOneShot(0_s);
++        static const Seconds animationInterval = [] {
++            const char* value = getenv("WEBKIT_ANIMATION_INTERVAL_MS");
++            return Seconds::fromMilliseconds(value ? atoi(value) : 25);
++        }();
++        Seconds delay;
++        if (m_state.reasons.containsOnly({ CompositionReason::Animation }))
++            delay = std::max(0_s, m_lastRenderTime + animationInterval - MonotonicTime::now());
++        if (!m_renderTimer.isActive() || (m_renderTimerDelayed && !delay)) {
++            m_renderTimerDelayed = !!delay;
++            m_renderTimer.startOneShot(delay);
++        }
+     } else
+         m_renderTimer.stop();
+ }
+@@ -581,6 +592,7 @@
+     TransformationMatrix viewportTransform;
+     viewportTransform.scale(deviceScaleFactor);
+ 
++    m_lastRenderTime = MonotonicTime::now();
+     m_surface->willRenderFrame(viewportSize);
+ 
+     RunLoop::mainSingleton().dispatch([this, protectedThis = Ref { *this }] {
+@@ -667,6 +679,8 @@
+     case State::Scheduled:
+         if (!m_state.isRenderTimerActive && !m_suspendedCount.load())
+             startRenderTimer();
++        else if (m_state.isRenderTimerActive && !m_state.reasons.containsOnly({ CompositionReason::Animation }))
++            updateRenderTimer();
+         break;
+     case State::InProgress:
+         m_state.state = State::ScheduledWhileInProgress;
+--- a/Source/WebKit/WebProcess/WebPage/CoordinatedGraphics/ThreadedCompositor.h
++++ b/Source/WebKit/WebProcess/WebPage/CoordinatedGraphics/ThreadedCompositor.h
+@@ -184,6 +184,8 @@
+     } m_attributes;
+ 
+     RunLoop::Timer m_renderTimer;
++    MonotonicTime m_lastRenderTime;
++    bool m_renderTimerDelayed { false };
+     std::unique_ptr<WebCore::TextureMapper> m_textureMapper;
+ 
+     struct {
+--- a/Source/WebKit/WebProcess/WebPage/glib/WebPageGLib.cpp
++++ b/Source/WebKit/WebProcess/WebPage/glib/WebPageGLib.cpp
+@@ -392,6 +392,10 @@
+ 
+ String WebPage::platformUserAgent(const URL& url) const
+ {
++    if (m_userAgent.contains("iPhone"_s) && url.protocolIs("https"_s) && url.host().startsWith("www.google."_s)
++        && (url.path() == "/"_s || url.path() == "/search"_s || url.path() == "/webhp"_s) && !getenv("WEBKIT_HEAVY_GOOGLE"))
++        return "Mozilla/5.0 (Android 15; Mobile; rv:146.0) Gecko/146.0 Firefox/146.0"_s;
++
+     if (url.isNull() || !m_page->settings().needsSiteSpecificQuirks())
+         return String();
+ 
+--- a/Source/WebKit/WebProcess/WebPage/EventDispatcher.cpp
++++ b/Source/WebKit/WebProcess/WebPage/EventDispatcher.cpp
+@@ -42,6 +42,7 @@
+ #include <WebCore/Page.h>
+ #include <WebCore/PageInlines.h>
+ #include <WebCore/WheelEventTestMonitor.h>
++#include <sys/resource.h>
+ #include <wtf/MainThread.h>
+ #include <wtf/RunLoop.h>
+ #include <wtf/SystemTracing.h>
+@@ -200,6 +201,9 @@
+ 
+ void EventDispatcher::wheelEvent(PageIdentifier pageID, const WebWheelEvent& wheelEvent, RectEdges<WebCore::RubberBandingBehavior> rubberBandableEdges, CompletionHandler<void(bool)>&& completionHandler)
+ {
++    static thread_local bool urgent;
++    if (!urgent && !isMainRunLoop())
++        urgent = !setpriority(PRIO_PROCESS, 0, -10);
+ #if ENABLE(MOMENTUM_EVENT_DISPATCHER)
+     if (m_momentumEventDispatcher->handleWheelEvent(pageID, wheelEvent, rubberBandableEdges)) {
+         completionHandler(true);
