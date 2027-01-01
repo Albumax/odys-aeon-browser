@@ -1,4 +1,4 @@
-"""On the tablet as root: real sites in the installed or the trial engine. sayfa_olc.py eski|yeni URL... -> seconds to 'finished', processor seconds after SURE (20) s, when the page came to rest, crashes"""
+"""On the tablet as root: real sites in the installed or the trial engine. page_bench.py eski|yeni URL... -> seconds to 'finished', processor seconds after SURE (20) s, when the page came to rest, crashes"""
 import os, subprocess, sys
 V = r'''import os,sys,time,glob
 import gi;gi.require_version("Gtk","3.0");gi.require_version("WebKit2","4.1")

@@ -1,4 +1,4 @@
-// Speed of the script engine: same work as linux/debian/js_olc.py, plus longer mixed work whose answers are checked.
+// Speed of the script engine: same work as linux/debian/js_bench.py, plus longer mixed work whose answers are checked.
 function T(f){let t=Date.now();let r=f();return [Date.now()-t,r]}
 function fib(n){return n<2?n:fib(n-1)+fib(n-2)}
 let is={

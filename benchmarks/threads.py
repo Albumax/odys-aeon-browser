@@ -1,4 +1,4 @@
-"""On the tablet as root: every second, which threads of ALL programs use the CPU (>= 6 %), and what the page thread waits for. is_parcaciklari.py SECONDS [START_AFTER]"""
+"""On the tablet as root: every second, which threads of ALL programs use the CPU (>= 6 %), and what the page thread waits for. threads.py SECONDS [START_AFTER]"""
 import collections, os, re, sys, time
 time.sleep(float(sys.argv[2]) if len(sys.argv) > 2 else 0)
 def oku():

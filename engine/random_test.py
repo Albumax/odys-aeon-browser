@@ -1,5 +1,5 @@
 #!/usr/bin/python3
-"""WSL: random programs; interpreter and JIT must print the same. rastgele.py SECONDS [SEED]"""
+"""WSL: random programs; interpreter and JIT must print the same. random_test.py SECONDS [SEED]"""
 import random, subprocess, sys, time, os, concurrent.futures as cf
 A = "/root/aeon/webkit"; S = A + "/sysroot"; L = A + "/yeni-jit"; W = A + "/ara/r"; os.makedirs(W, exist_ok=True)
 end = time.time() + float(sys.argv[1]); seed0 = int(sys.argv[2]) if len(sys.argv) > 2 else random.randrange(10**6)

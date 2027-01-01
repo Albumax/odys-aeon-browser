@@ -1,6 +1,6 @@
-"""On the tablet as root: play a web video WITH sound in our browser engine and look for stutter. youtube_olc.py URL [LOAD_SECONDS] [ENV=..]  (TAM=25: fullscreen after 25 s)
+"""On the tablet as root: play a web video WITH sound in our browser engine and look for stutter. youtube_bench.py URL [LOAD_SECONDS] [ENV=..]  (TAM=25: fullscreen after 25 s)
 Prints for 5 s blocks: resolution, frames shown, dropped, longest gap between two frames, gaps > 120 ms, stalls, seconds buffered; then the busiest threads.
-The page counts only what its own script sees; "EKRAN" = frames really handed to the screen (needs the engine with dogrudan.py), per 5 s."""
+The page counts only what its own script sees; "EKRAN" = frames really handed to the screen (needs the engine with direct_scanout.py), per 5 s."""
 import collections, os, re, subprocess, sys, time
 URL, LOAD = sys.argv[1], int(sys.argv[2]) if len(sys.argv) > 2 and sys.argv[2].isdigit() else 30
 V = r'''import sys

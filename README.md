@@ -15,16 +15,16 @@ GTK 4 browsers and Firefox need OpenGL ES 3. On a Mali-400 they draw everything 
 
 | File | Purpose |
 |---|---|
-| `motor/jit32.py` | Switches the JavaScript JIT back on for 32-bit ARM; upstream forces it off |
-| `motor/dogrudan.py`, `motor/webkit.patch` | Hands finished frames straight to the Wayland compositor instead of repainting a GTK 3 window |
-| `motor/ayarla.sh`, `derle.sh`, `arac.cmake` | Cross build with clang |
-| `motor/sina.js`, `sina.sh`, `rastgele.py` | Checks that the JIT and the interpreter give the same answers |
-| `olcum/` | Scripts for measuring scrolling, start-up, video and frame rate |
+| `engine/jit32.py` | Switches the JavaScript JIT back on for 32-bit ARM; upstream forces it off |
+| `engine/direct_scanout.py`, `engine/webkit.patch` | Hands finished frames straight to the Wayland compositor instead of repainting a GTK 3 window |
+| `engine/configure.sh`, `build.sh`, `toolchain.cmake` | Cross build with clang |
+| `engine/test.js`, `test.sh`, `random_test.py` | Checks that the JIT and the interpreter give the same answers |
+| `benchmarks/` | Scripts for measuring scrolling, start-up, video and frame rate |
 
 ## Install
 
-1. Copy `tarayici.py` to `/usr/local/lib/aeon/` and `tarayici` to `/usr/local/bin/`. Needs Python 3, GTK 3 and WebKit2GTK 4.1.
-2. Optional: unpack `aeon-webkit.tgz` from [Releases](https://github.com/Albumax/odys-aeon-tarayici/releases) into `/opt/aeon-webkit`. It is built for Debian 13 armhf.
+1. Copy `browser.py` to `/usr/local/lib/aeon/tarayici.py` (the launcher expects this name) and `tarayici` to `/usr/local/bin/`. Needs Python 3, GTK 3 and WebKit2GTK 4.1.
+2. Optional: unpack `aeon-webkit.tgz` from [Releases](https://github.com/Albumax/odys-aeon-browser/releases) into `/opt/aeon-webkit`. It is built for Debian 13 armhf.
 
 Without the engine from step 2 the browser uses Debian's own WebKitGTK.
 

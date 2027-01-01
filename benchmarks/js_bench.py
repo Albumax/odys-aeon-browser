@@ -1,4 +1,4 @@
-"""On the tablet as root: speed of JavaScript in the two engines, in a window of its own. js_olc.py [webkit|yeni|nojit|firefox ...]"""
+"""On the tablet as root: speed of JavaScript in the two engines, in a window of its own. js_bench.py [webkit|yeni|nojit|firefox ...]"""
 import http.server, os, subprocess, sys, tempfile, threading, time, urllib.parse, shutil
 H = b"""<!doctype html><meta charset=utf-8><div id=d></div><script>
 function T(f){let t=performance.now();f();return (performance.now()-t).toFixed(0)}

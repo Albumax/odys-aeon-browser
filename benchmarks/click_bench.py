@@ -1,5 +1,5 @@
 """On the tablet as root: load a page, then follow its first result link, with the real browser's settings; where does the time go?
-tik_olc.py URL [LINK_JS] [ENV=..]   times in ms from the start of each load; CPU: 100 = one core"""
+click_bench.py URL [LINK_JS] [ENV=..]   times in ms from the start of each load; CPU: 100 = one core"""
 import collections, os, re, resource, subprocess, sys, time
 V = r'''import sys,os,time,json
 try: os.setpriority(os.PRIO_PROCESS,0,-10)

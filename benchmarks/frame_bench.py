@@ -1,4 +1,4 @@
-"""On the tablet as root: how many frames of an animated page reach the screen? kare_olc.py [WxH|tam] [ENV=..]  (tam = maximized)
+"""On the tablet as root: how many frames of an animated page reach the screen? frame_bench.py [WxH|tam] [ENV=..]  (tam = maximized)
 rAF = frames the page makes, ciz = draws of the browser window, ara = longest gap."""
 import os, subprocess, sys, time
 V = r'''import sys,time

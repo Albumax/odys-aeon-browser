@@ -1,4 +1,4 @@
-"""On the tablet as root: play a file (or the video of a web address) in a web page. video_olc.py eski|yeni kum|kumsuz FILE [ENV=..] -> frames, dropped frames, processor, is the hardware decoder open?  (kumsuz = without the browser's sandbox)"""
+"""On the tablet as root: play a file (or the video of a web address) in a web page. video_bench.py eski|yeni kum|kumsuz FILE [ENV=..] -> frames, dropped frames, processor, is the hardware decoder open?  (kumsuz = without the browser's sandbox)"""
 import glob, http.server, os, re, subprocess, sys, threading, time
 F = sys.argv[3]   # BEKLE=seconds before the processor is measured (web address: about 38)
 class S(http.server.BaseHTTPRequestHandler):

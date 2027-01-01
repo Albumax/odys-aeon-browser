@@ -1,4 +1,4 @@
-"""On the tablet as root: keep the video bytes a page plays, to test the decoder alone. yt_parca.py URL AD=name [ENV=..] -> /tmp/yk/name.mp4"""
+"""On the tablet as root: keep the video bytes a page plays, to test the decoder alone. yt_parts.py URL AD=name [ENV=..] -> /tmp/yk/name.mp4"""
 import os, re, subprocess, sys
 V = r'''import sys,gi,subprocess
 gi.require_version("Gtk","3.0");gi.require_version("WebKit2","4.1")

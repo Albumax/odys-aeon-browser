@@ -1,4 +1,4 @@
-"""On the tablet as root: YouTube as a real user sees it (no script running in the page). yt_zaman.py URL [TAM=20] [SURE=70] [ENV=..]
+"""On the tablet as root: YouTube as a real user sees it (no script running in the page). yt_timing.py URL [TAM=20] [SURE=70] [ENV=..]
 Per 5 s: frames/s on the screen, longest gap, CPU % of the page thread, the compositor thread and the whole web process."""
 import resource, collections, os, re, subprocess, sys, time
 V = r'''import sys,os

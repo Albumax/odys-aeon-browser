@@ -1,4 +1,4 @@
-"""WSL: names for `perf script -F time,ip,dso` output. profil_ad.py FILE WEBKIT_BASE_HEX JSC_BASE_HEX (first address of each library in /proc/PID/maps)"""
+"""WSL: names for `perf script -F time,ip,dso` output. profile_names.py FILE WEBKIT_BASE_HEX JSC_BASE_HEX (first address of each library in /proc/PID/maps)"""
 import bisect, collections, re, subprocess, sys
 D = "/root/aeon/webkit/derleme/lib/"
 def tab(f):

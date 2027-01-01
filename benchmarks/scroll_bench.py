@@ -1,4 +1,4 @@
-"""On the tablet as root: swipe a page with a finger (uinput) while it loads and when it is quiet. kaydir_olc.py URL [T1,T2=3,13] [ENV=..]
+"""On the tablet as root: swipe a page with a finger (uinput) while it loads and when it is quiet. scroll_bench.py URL [T1,T2=3,13] [ENV=..]
 For each swipe block (3 swipes, 2.4 s): pictures handed to the screen per second, gaps over 50 ms, longest gap, CPU by thread (100 = one core)"""
 import collections, fcntl, os, re, resource, struct, subprocess, sys, time
 sys.argv[0] = "x"
